@@ -364,7 +364,7 @@ async function run() {
       MEDIA_MCP_BEARER_TOKEN: "test-token",
       MEDIA_MCP_HOST: "127.0.0.1",
       MEDIA_MCP_PORT: String(mediaPort),
-      MEDIA_MCP_PATH_MAPS: `/movies=${mediaRoot},/tv=${mediaRoot},/library=${plexRoot},/library/downloads=${plexRoot},/legacy-downloads=${downloadsRoot}`,
+      MEDIA_MCP_PATH_MAPS: `/movies=${mediaRoot},/tv=${mediaRoot},/library=${plexRoot},/library/downloads=${plexRoot},/legacy-downloads=${downloadsRoot},/films=/mnt/unraid/media/Movies`,
       MEDIA_MCP_MEDIA_PATH: "/library",
       MEDIA_MCP_DOWNLOADS_PATH: "/library/downloads",
       MEDIA_MCP_MEDIA_ROOTS: `${mediaRoot},${plexRoot}`,
@@ -477,6 +477,15 @@ async function run() {
       ["/mnt/unraid/downloads/example.mkv"],
       "only the longest matching source root may produce a mapped candidate"
     );
+
+    for (const downloadsPath of ["/movies", mediaRoot, "/films", "/mnt/unraid/media/Movies"]) {
+      const libraryEnvironment = await tool("media_archive_environment_check", { downloadsPath, writeTest: false });
+      assert.deepEqual(libraryEnvironment.pathCandidates, [], "library aliases must not double as download roots");
+    }
+    const legacyDownloads = await tool("media_archive_environment_check", {
+      downloadsPath: "/legacy-downloads", writeTest: false
+    });
+    assert.deepEqual(legacyDownloads.pathCandidates, [downloadsRoot]);
 
     const traversalEnvironment = await tool("media_archive_environment_check", {
       downloadsPath: "/legacy-downloads/../../../config",

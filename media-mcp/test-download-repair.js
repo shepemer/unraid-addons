@@ -190,6 +190,41 @@ await assert.rejects(() => staleSource.api.suppressMovieSource({ movieId: 2, mov
 const ambiguousSource = fixture({ movieHistory: [1, 2].map(id => ({ id, movieId: 2, eventType: "downloadFolderImported", sourceTitle: `Source ${id}`, data: { movieFileId: 20 } })) });
 await assert.rejects(() => ambiguousSource.api.suppressMovieSource({ movieId: 2, movieFileId: 20 }), /unambiguous/);
 
+const discImport = {
+  id: 32, movieId: 2, downloadId: "disc-download", eventType: "downloadFolderImported", sourceTitle: "00007",
+  date: "2026-11-11T00:00:01Z", data: { fileId: "20", importedPath: "/private/movie/file.mkv", droppedPath: "/private/disc/BDMV/STREAM/00007.m2ts" }
+};
+const discGrab = { id: 29, movieId: 2, downloadId: discImport.downloadId, eventType: "grabbed", sourceTitle: "Fixture_Release_[HD]" };
+const disc = fixture({ movieHistory: [discImport, { ...discGrab, movieId: 3 }, { ...discGrab, downloadId: "other" }, discGrab] });
+const fileTarget = { movieId: 2, movieFileId: 20 };
+const preview = await disc.api.suppressMovieSource(fileTarget);
+assert.equal(preview.dryRun, true);
+assert.equal(preview.historyId, discImport.id);
+assert.equal(preview.grabHistoryId, discGrab.id);
+assert.equal(preview.sourceTitle, discGrab.sourceTitle, "use the release title instead of the imported disc segment");
+assert.doesNotMatch(JSON.stringify(preview), /00007|private|disc-download/);
+assert.equal(disc.calls.some(call => call.method), false);
+const applied = await disc.api.suppressMovieSource({ ...fileTarget, historyId: preview.historyId, sourceTitle: preview.sourceTitle, dryRun: false });
+assert.equal(applied.verified, true);
+assert.equal(disc.state.format.specifications[0].fields[0].value, "(?i)^Fixture_Release_\\[HD\\]$");
+for (const [movieHistory, extra, error] of [
+  [[discImport], {}, /release title/],
+  [[discImport, { ...discGrab, movieId: 3 }], {}, /release title/],
+  [[discImport, { ...discGrab, downloadId: "unrelated" }], {}, /release title/],
+  [[{ ...discImport, downloadId: "" }, { ...discGrab, downloadId: "" }], {}, /release title/],
+  [[discImport, discGrab, { ...discGrab, id: 28, sourceTitle: "Other" }], { sourceTitle: discGrab.sourceTitle }, /ambiguous/],
+  [[discImport, discGrab], { sourceTitle: discImport.sourceTitle }, /expected sourceTitle/],
+  [[discImport, { ...discGrab, sourceTitle: "00007.m2ts" }], {}, /release title/],
+  [[{ ...discImport, data: { fileId: "20", movieFileId: 21 } }, discGrab], {}, /No exact/],
+  [[{ ...discImport, data: { fileId: "21", importedPath: discImport.data.importedPath }, date: "2026-11-11T00:00:00Z" }, discGrab], {}, /No exact/],
+  [[{ ...discImport, data: { importedPath: discImport.data.importedPath } }, discGrab], {}, /No exact/],
+  [[{ ...discImport, eventType: "downloadFailedToImport" }, discGrab], {}, /No exact/]
+]) {
+  const invalid = fixture({ movieHistory });
+  await assert.rejects(() => invalid.api.suppressMovieSource({ ...fileTarget, ...extra, dryRun: false }), error);
+  assert.equal(invalid.calls.some(call => call.method), false, "unverified sources must not trigger writes");
+}
+
 const input = { guid: "release-guid", indexerId: 5, title: "Fixture.S01E01", category: "sonarr", waitMs: 0 };
 const handoff = fixture();
 assert.equal((await handoff.api.importProwlarrTorrent(input)).dryRun, true);
@@ -273,6 +308,13 @@ assert.equal((await staleImport.api.watchImport({ service: "sonarr", downloadId:
 const staleMovie = fixture({ importData: { movieFileId: 999 } });
 staleMovie.state.importedIds = [11];
 assert.equal((await staleMovie.api.watchImport({ service: "radarr", downloadId: hash, movieId: 2, waitMs: 0 })).complete, false);
+const currentMovie = fixture({ importData: discImport.data, importDate: discImport.date });
+currentMovie.state.importedIds = [11];
+assert.equal((await currentMovie.api.watchImport({ service: "radarr", downloadId: hash, movieId: 2, waitMs: 0 })).complete, true);
+assert.equal(currentMovie.calls.some(call => call.resource === "moviefile/20"), false, "an exact Radarr fileId needs no path fallback");
+const conflictingMovie = fixture({ importData: { fileId: "99", movieFileId: 20 } });
+conflictingMovie.state.importedIds = [11];
+assert.equal((await conflictingMovie.api.watchImport({ service: "radarr", downloadId: hash, movieId: 2, waitMs: 0 })).complete, false);
 const pathMovie = fixture({ importData: { importedPath: "/private/movie/file.mkv" } });
 pathMovie.state.importedIds = [11];
 assert.equal((await pathMovie.api.watchImport({ service: "radarr", downloadId: hash, movieId: 2, waitMs: 0 })).complete, true, "matching current file path and exact import timestamp can establish identity when history omits file IDs");
