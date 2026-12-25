@@ -157,7 +157,7 @@ DockerMan owns host ports and mounts plus credentials that must exist before sta
 
    - Sonarr: `SONARR_URL` and `SONARR_API_KEY`
    - Radarr: `RADARR_URL` and `RADARR_API_KEY`
-   - Plex: `PLEX_URL` and `PLEX_TOKEN`
+   - Plex: `PLEX_URL` and `PLEX_TOKEN`. When Plex requires secure connections, use the server's local HTTPS URL with its certificate hostname. Confirm it resolves to the LAN address from inside `media-mcp` and that `plex_get_metadata` works for a current item. Keep TLS verification enabled.
    - Bazarr: `BAZARR_URL` and `BAZARR_API_KEY`
    - Prowlarr: `PROWLARR_URL` and `PROWLARR_API_KEY`
    - qBittorrent: `QBITTORRENT_URL`, `QBITTORRENT_USERNAME`, and `QBITTORRENT_PASSWORD`
@@ -243,6 +243,8 @@ docker compose \
 ```
 
 The override uses `create_host_path: false`, so startup fails instead of creating a misspelled share. Leave the mounts, `MEDIA_MCP_DOWNLOADS_PATH`, `MEDIA_MCP_MEDIA_PATH`, and `MEDIA_MCP_MEDIA_ROOTS` blank when direct filesystem tools are not needed. A service-path setting is useful only when the media apps report a different root from the corresponding fixed container mount. Multiple source namespaces or custom destination subdirectories require an expert manual legacy `MEDIA_MCP_PATH_MAPS` environment override; that compatibility input is intentionally not exposed by the template or base Compose file.
+
+For example, if Plex sees the library at `/data` and Radarr sees just its `Movies` subdirectory at `/movies`, set `MEDIA_MCP_MEDIA_PATH=/data` and include `/movies=/mnt/unraid/media/Movies` in `MEDIA_MCP_PATH_MAPS`. Preserve existing mappings and match capitalization exactly. Verify each service path with `media_path_map_status` using the same file. Mappings into the media mount or a configured media root do not grant archive extraction access.
 
 If Fix Common Problems already reports two differently cased shares, stop every container that mounts either path. Compare both shares and their per-disk directories before moving or deleting anything:
 
@@ -378,6 +380,10 @@ archive-tools-check --downloads-dir /mnt/unraid/downloads
 ## Optional Media Issue Agent
 
 `media-issue-agent` is a separate worker for user-reported media issues. It periodically reconciles Plex-native reports, Seerr-family issues, and locally archived Slack reports, writes a GitHub-flavored Markdown table with stable numeric indexes, serves a password-protected Web UI, and stores automation bookkeeping in SQLite.
+
+Plex community reports can arrive even when the local server rejects metadata requests. In the `poll_completed` log payload, `plexMetadataFailureCount` counts affected Plex reports and `plexMetadataNotFoundCount` counts the subset returning HTTP 404, often older items removed from the library. The first poll with other metadata failures emits `poll_plex_metadata_failures`. Check the local Plex connection when that warning appears.
+
+For Radarr source suppression, preview `radarr_blocklist_movie_file_source` with the movie and file IDs. When an import came from a disc stream, the preview uses the original release title from a unique grab for the same movie and download. Confirm the returned `historyId` and `sourceTitle` before applying an approved action. An ambiguous match stops the operation.
 
 Important behavior:
 

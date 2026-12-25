@@ -19,8 +19,8 @@ const bearerToken = env.MEDIA_MCP_BEARER_TOKEN || "";
 const requestTimeoutMs = Number(env.MEDIA_MCP_REQUEST_TIMEOUT_MS || 30000);
 const mediaProbeCommandTimeoutMs = Number(env.MEDIA_MCP_MEDIA_PROBE_COMMAND_TIMEOUT_MS || 30000);
 const allowedHosts = allowedHostnames(env.MEDIA_MCP_ALLOWED_HOSTS, "media-mcp", host);
-const mediaPathMaps = configuredMediaPathMaps(env);
 const mediaDeleteRoots = configuredMediaDeleteRoots(env.MEDIA_MCP_MEDIA_ROOTS || env.MEDIA_MCP_ALLOWED_MEDIA_ROOTS || "");
+const mediaPathMaps = configuredMediaPathMaps(env);
 
 if (!bearerToken) {
   console.error("media-mcp: MEDIA_MCP_BEARER_TOKEN is required");
@@ -791,8 +791,13 @@ function configuredMediaPathMaps(environment) {
     process.exit(1);
   }
   const legacyMappings = environment.MEDIA_MCP_PATH_MAPS || environment.CODEX_MEDIA_PATH_MAPS || "";
+  const libraryRoots = ["/mnt/unraid/media", ...mediaDeleteRoots];
   const mappings = [
-    ...parsePathMaps(legacyMappings, "legacy"),
+    ...parsePathMaps(legacyMappings).map(mapping => ({
+      ...mapping,
+      // An alias for a library subdirectory must not authorize archive extraction there.
+      scope: libraryRoots.some(root => resolvedPathInside(root, mapping.target)) ? "media" : "legacy"
+    })),
     ...(mediaSource ? [{ source: mediaSource, target: "/mnt/unraid/media", scope: "media" }] : []),
     ...(downloadsSource ? [{ source: downloadsSource, target: "/mnt/unraid/downloads", scope: "downloads" }] : [])
   ];
@@ -804,7 +809,7 @@ function configuredMediaPathMaps(environment) {
     .sort((a, b) => b.source.length - a.source.length);
 }
 
-function parsePathMaps(value, scope = "legacy") {
+function parsePathMaps(value) {
   const mappings = String(value || "")
     .split(",")
     .map(entry => entry.trim())
@@ -830,7 +835,7 @@ function parsePathMaps(value, scope = "legacy") {
       ) {
         return null;
       }
-      return { source: resolvedSource, target: resolvedTarget, scope };
+      return { source: resolvedSource, target: resolvedTarget };
     })
     .filter(Boolean);
   return mappings;

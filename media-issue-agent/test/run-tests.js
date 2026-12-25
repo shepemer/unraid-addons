@@ -218,6 +218,51 @@ async function testPollOnceRecordsPartialIssueDetailFailures() {
   await rm(dir, { recursive: true, force: true });
 }
 
+async function testPollPlexMetadataFailures() {
+  const dir = await tempDir();
+  const logPath = path.join(dir, "agent.log");
+  const lookupError = "Plex metadata lookup failed: fetch failed private-fixture";
+  let degraded = false;
+  try {
+    const agent = new MediaIssueAgent({
+      dbPath: path.join(dir, "state.sqlite"),
+      logPath,
+      suppressInitLog: true,
+      recoverStaleRunSeconds: 300,
+      issueSnapshotRetention: 10
+    }, {
+      async callTool(name) {
+        if (name === "plex_reported_issues") {
+          return { records: [
+            { source: "plex", id: "gone", comments: [], warnings: ["Plex metadata lookup failed: 404 Not Found: private-fixture"] },
+            { source: "plex", id: "current", commentCount: 1 },
+            { source: "plex", id: "other", comments: [], warnings: [null, "Other warning"] },
+            { source: "seerr", id: 1, warnings: [lookupError] }
+          ] };
+        }
+        assert.equal(name, "plex_issue_details");
+        return { issue: { comments: [], warnings: degraded ? [lookupError, lookupError] : [] } };
+      }
+    });
+    for (degraded of [false, true, true, false, true]) {
+      const result = await agent.pollOnce();
+      assert.equal(result.issueCount, 4);
+      assert.equal(result.detailFailureCount, 0);
+      assert.equal(result.plexMetadataFailureCount, degraded ? 2 : 1);
+      assert.equal(result.plexMetadataNotFoundCount, 1);
+    }
+    const log = await readFile(logPath, "utf8");
+    assert.doesNotMatch(log, /private-fixture/);
+    const events = log.trim().split("\n").map(line => JSON.parse(line));
+    const completed = events.filter(line => line.event === "poll_completed");
+    assert.deepEqual(completed.map(line => line.payload.plexMetadataFailureCount), [1, 2, 2, 1, 2]);
+    const warnings = events.filter(line => line.event === "poll_plex_metadata_failures" && line.level === "warn");
+    assert.deepEqual(warnings.map(line => line.payload.snapshotId), [completed[1].payload.snapshotId, completed[4].payload.snapshotId]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 async function testPollOncePreservesClosedLifecycleOnTransientDetailFailure() {
   const dir = await tempDir();
   const dbPath = path.join(dir, "state.sqlite");
@@ -3922,6 +3967,7 @@ async function testWebAuthAndApi() {
 async function run() {
   await testPlexClosedFilter();
   await testPollOnceRecordsPartialIssueDetailFailures();
+  await testPollPlexMetadataFailures();
   await testPollOncePreservesClosedLifecycleOnTransientDetailFailure();
   await testPollOnceSendsPushoverForNewOpenIssuesOnly();
   await testPushoverFailureDoesNotFailPolling();

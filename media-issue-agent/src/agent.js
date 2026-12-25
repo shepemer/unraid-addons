@@ -2067,6 +2067,22 @@ function lastSnapshotEntriesByIssue(dbPath) {
   return new Map(snapshotEntries(dbPath, snapshot.id).map(entry => [issueIdentity(entry), entry]));
 }
 
+function plexMetadataFailureCounts(issues) {
+  let plexMetadataFailureCount = 0;
+  let plexMetadataNotFoundCount = 0;
+  for (const issue of issues) {
+    const warnings = issue.raw?.warnings;
+    if (issue.source !== "plex" || !Array.isArray(warnings)) continue;
+    // The issue request can succeed even when its local Plex lookup failed.
+    // Count affected reports without logging response bodies or private URLs.
+    const warning = warnings.find(value => typeof value === "string" && value.startsWith("Plex metadata lookup failed:"));
+    if (!warning) continue;
+    plexMetadataFailureCount += 1;
+    if (/^Plex metadata lookup failed:\s*404\b/.test(warning)) plexMetadataNotFoundCount += 1;
+  }
+  return { plexMetadataFailureCount, plexMetadataNotFoundCount };
+}
+
 function preserveLastKnownLifecycleForDetailFailures(issues, previousEntries) {
   if (!previousEntries.size) {
     return { issues, preserved: [] };
@@ -2213,6 +2229,7 @@ export class MediaIssueAgent {
     this.activeInvestigationRuns = new Map();
     this.investigationRunner = options.investigationRunner || runCodex;
     this.pollPromise = null;
+    this.plexMetadataDegraded = false;
     this.slackInvestigationPromise = null;
     this.slackControlRuns = new Map();
     this.slackFailurePublications = new Map();
@@ -2450,21 +2467,24 @@ export class MediaIssueAgent {
     }
     await this.notifyNewOpenIssues(notificationIssues, snapshot.id);
     if (this.slackService) this.scheduleSlackInvestigations();
-    this.diagnostic("info", "poll_completed", {
-      snapshotId: snapshot.id,
-      issueCount: issues.length,
-      openIssueCount: issues.filter(issue => !issue.isClosed).length,
-      closedIssueCount: issues.filter(issue => issue.isClosed).length,
-      detailFailureCount: detailFailures.length
-    });
-    return {
+    const metadata = plexMetadataFailureCounts(issues);
+    // Historical reports may refer to deleted items. Warn once per incident
+    // when failures extend beyond those missing items.
+    const degraded = metadata.plexMetadataFailureCount > metadata.plexMetadataNotFoundCount;
+    if (degraded && !this.plexMetadataDegraded) {
+      this.diagnostic("warn", "poll_plex_metadata_failures", { snapshotId: snapshot.id, ...metadata });
+    }
+    this.plexMetadataDegraded = degraded;
+    const summary = {
       snapshotId: snapshot.id,
       issueCount: issues.length,
       openIssueCount: issues.filter(issue => !issue.isClosed).length,
       closedIssueCount: issues.filter(issue => issue.isClosed).length,
       detailFailureCount: detailFailures.length,
-      markdown
+      ...metadata
     };
+    this.diagnostic("info", "poll_completed", summary);
+    return { ...summary, markdown };
   }
 
   async notifyNewOpenIssues(issues, snapshotId) {

@@ -64,6 +64,41 @@ function matchingHash(torrent, hashes) {
   return [torrent?.hash, torrent?.infohash_v1, torrent?.infohash_v2].some(value => hashes.includes(String(value || "").toLowerCase()));
 }
 
+function matchesImportPathAndDate(record, file) {
+  const importedAt = Date.parse(record.date);
+  return Boolean(file?.path && file.path === record.data?.importedPath
+    && Number.isFinite(importedAt) && importedAt === Date.parse(file.dateAdded));
+}
+
+function movieImportFileIds(record) {
+  return [record.data?.fileId, record.data?.movieFileId, record.movieFileId].filter(id => id != null);
+}
+
+function matchesMovieImport(record, fileId, file) {
+  // Radarr's fileId is often a string. The import and file timestamps can differ
+  // even for the same file. Never use the path fallback to override an ID.
+  const fileIds = movieImportFileIds(record);
+  if (!fileIds.length) return matchesImportPathAndDate(record, file);
+  return fileIds.every(id => id === Number(fileId) || id === String(fileId));
+}
+
+function movieReleaseSource(history, imported) {
+  // A disc import may be named after an individual stream. Link the original
+  // release only through the same movie and a nonempty, exact download ID.
+  const grabs = typeof imported.downloadId === "string" && imported.downloadId.trim()
+    ? history.filter(record => /^grabbed$/i.test(record.eventType) && Number(record.movieId) === Number(imported.movieId)
+      && record.downloadId === imported.downloadId)
+    : [];
+  if (grabs.length > 1) throw new Error("Multiple grabs match the imported download; the release is ambiguous");
+  const sourceTitle = grabs.length ? grabs[0].sourceTitle : imported.sourceTitle;
+  if (typeof sourceTitle !== "string" || !sourceTitle.trim() || strip(sourceTitle) !== sourceTitle
+    || /^\d+(?:\.m2ts)?$/i.test(sourceTitle.trim())
+    || (!grabs.length && /[\\/]BDMV[\\/]STREAM[\\/]/i.test(imported.data?.droppedPath))) {
+    throw new Error("No safe release title found for this import; a disc segment requires an exact matching grab");
+  }
+  return { historyId: imported.id, sourceTitle, ...(grabs.length ? { grabHistoryId: grabs[0].id } : {}) };
+}
+
 export function exactTorrentFromAddResult(torrents, release, addResult) {
   const magnet = String(release?.magnetUrl || "").match(/[?&]xt=urn:btih:([a-f0-9]{40})(?:&|$)/i)?.[1];
   const hashes = [release?.infoHash, release?.infohash, magnet, ...(Array.isArray(addResult?.added_torrent_ids) ? addResult.added_torrent_ids : [])]
@@ -204,14 +239,12 @@ export function createDownloadRepairCapabilities(deps) {
       if (Number(file?.id) !== input.movieFileId || Number(file?.movieId) !== input.movieId) throw new Error("Movie file does not belong to the requested movie");
     }
     const history = records(await read("history/movie", { query: { movieId: input.movieId } }));
-    const matchesFile = record => !file || (positive(record.data?.movieFileId)
-      ? Number(record.data.movieFileId) === input.movieFileId
-      : Boolean(file.path && record.data?.importedPath === file.path && Number.isFinite(Date.parse(file.dateAdded)) && Date.parse(file.dateAdded) === Date.parse(record.date)));
-    const matches = history.filter(record => Number(record.movieId) === input.movieId && /import|downloadfolderimported/i.test(String(record.eventType))
-      && (input.historyId ? Number(record.id) === input.historyId : Boolean(file)) && matchesFile(record)
-      && (!input.sourceTitle || record.sourceTitle === input.sourceTitle));
-    if (matches.length !== 1 || !matches[0]?.sourceTitle) throw new Error("No exact unambiguous imported source history matched; provide the original historyId and expected sourceTitle");
-    const source = matches[0];
+    const matches = history.filter(record => Number(record.movieId) === input.movieId && /^(downloadFolderImported|movieFileImported|imported)$/i.test(record.eventType)
+      && (input.historyId ? Number(record.id) === input.historyId : Boolean(file))
+      && (!file || matchesMovieImport(record, input.movieFileId, file)));
+    if (matches.length !== 1) throw new Error("No exact unambiguous imported source history matched; provide the original historyId and expected sourceTitle");
+    const source = movieReleaseSource(history, matches[0]);
+    if (input.sourceTitle && input.sourceTitle !== source.sourceTitle) throw new Error("The expected sourceTitle does not match the exact release title");
     const pattern = `(?i)^${escapeRegex(source.sourceTitle)}$`;
     const profile = await read(`qualityprofile/${movie.qualityProfileId}`);
     if (Number(profile?.id) !== Number(movie.qualityProfileId)) throw new Error("The movie quality profile was not found");
@@ -224,7 +257,7 @@ export function createDownloadRepairCapabilities(deps) {
       if (!Number.isSafeInteger(score) || minimumOtherScore + score < -2147483648 || maximumOtherScore > 2147483647) throw new Error("The profile score range cannot safely guarantee source suppression");
       return { score, maximumOtherScore, maximumSuppressedScore: maximumOtherScore + score, minimumAcceptedScore: Number(current.minFormatScore || 0) };
     };
-    const base = { movieId: input.movieId, historyId: source.id, sourceTitle: source.sourceTitle, originalQualityProfileId: profile.id, ...suppressionScore(profile), nativeBlocklist: false, exactReleaseSuppression: true, searchQueued: false, monitoringChanged: false, verified: false,
+    const base = { movieId: input.movieId, ...source, originalQualityProfileId: profile.id, ...suppressionScore(profile), nativeBlocklist: false, exactReleaseSuppression: true, searchQueued: false, monitoringChanged: false, verified: false,
       scope: { affectedMovieIds: [input.movieId], copiesAssignedProfile: true, modifiesOriginalProfile: false, changesMovieProfileAssignment: true } };
     if (input.dryRun !== false) return { ...base, dryRun: true, note: "Creates a dedicated exact-title format and copies the assigned quality profile for only this movie. Existing shared profiles/formats remain unchanged. Native history-failed would trigger replacement searches." };
     const suffix = randomUUID().slice(0, 8);
@@ -386,13 +419,10 @@ export function createDownloadRepairCapabilities(deps) {
     const maxPolls = Math.max(1, Math.ceil(waitMs / 1000) + 1);
     let latest = { service, complete: false, phase: "checking", expectedTargets: expected, verifiedImportedTargets: 0, checkedTargets: 0 };
     const finish = (extra = {}) => ({ ...latest, elapsedMs: now() - started, timedOut: !latest.complete && latest.phase !== "blocked", ...extra });
-    const sameFile = (record, current, fileId, kind) => {
-      const importedId = record.data?.[`${kind}FileId`] ?? record[`${kind}FileId`];
+    const sameEpisodeFile = (record, current, fileId) => {
+      const importedId = record.data?.episodeFileId ?? record.episodeFileId;
       if (positive(importedId)) return Number(importedId) === Number(fileId);
-      const importedAt = Date.parse(record.date);
-      const currentAddedAt = Date.parse(current?.dateAdded);
-      return Boolean(current?.path && record.data?.importedPath && current.path === record.data.importedPath
-        && Number.isFinite(importedAt) && importedAt === currentAddedAt);
+      return matchesImportPathAndDate(record, current);
     };
     try {
       for (let poll = 0; poll < maxPolls; poll++) {
@@ -442,7 +472,7 @@ export function createDownloadRepairCapabilities(deps) {
                 currentFile = files.get(Number(episode.episodeFileId));
                 if (Number(currentFile?.id) !== Number(episode.episodeFileId)) continue;
               }
-              if (imports.some(record => sameFile(record, currentFile, episode.episodeFileId, "episode"))) latest.verifiedImportedTargets++;
+              if (imports.some(record => sameEpisodeFile(record, currentFile, episode.episodeFileId))) latest.verifiedImportedTargets++;
             }
           } else {
             const movie = await read(`movie/${input.movieId}`);
@@ -452,8 +482,8 @@ export function createDownloadRepairCapabilities(deps) {
             const imports = imported.filter(record => Number(record.movieId) === input.movieId);
             let currentFile = movie.movieFile;
             if (movie.hasFile === true && positive(fileId) && imports.length) {
-              if (!imports.some(record => positive(record.data?.movieFileId ?? record.movieFileId)) && !currentFile?.path) currentFile = await read(`moviefile/${fileId}`);
-              if (imports.some(record => sameFile(record, currentFile, fileId, "movie"))) latest.verifiedImportedTargets = 1;
+              if (!imports.some(record => movieImportFileIds(record).length) && !currentFile?.path) currentFile = await read(`moviefile/${fileId}`);
+              if (imports.some(record => matchesMovieImport(record, fileId, currentFile))) latest.verifiedImportedTargets = 1;
             }
           }
           latest.complete = latest.verifiedImportedTargets === expected;
@@ -491,7 +521,7 @@ export function registerDownloadRepairTools(server, { z, jsonText, capabilities 
   register("radarr_update_movie_monitoring", "Update one exact Radarr movie's monitored flag with dry-run, optional expected-state guard, and verification. Does not start searches.", {
     movieId: id(), monitored: z.boolean(), expectedMonitored: z.boolean().optional(), dryRun: dryRun()
   }, capabilities.updateMovieMonitoring, mutation);
-  for (const name of ["radarr_blocklist_movie_file_source", "radarr_blocklist_movie_source"]) register(name, "Suppress an exact imported movie source derived from movieFileId or original historyId. Copies the assigned quality profile for only this movie and adds an exact-title penalty below the threshold even with all positive format scores. Shared profiles/formats are not modified. No search, monitoring change, or file deletion. Dry-run first.", {
+  for (const name of ["radarr_blocklist_movie_file_source", "radarr_blocklist_movie_source"]) register(name, "Suppress one movie release by movieFileId or import historyId. Dry-run first to resolve the exact sourceTitle from the linked grab when available, then use that title as the expected sourceTitle. Copies the assigned quality profile for only this movie and adds an exact-title penalty below the threshold even with all positive format scores. Shared profiles/formats are not modified. No search, monitoring change, or file deletion.", {
     movieId: id(), movieFileId: id().optional(), historyId: id().optional(), sourceTitle: z.string().min(1).max(1000).optional(), dryRun: dryRun()
   }, capabilities.suppressMovieSource, mutation);
   register("qbittorrent_import_prowlarr_torrent", "Fetch one freshly matched Prowlarr torrent through its configured download proxy, hash the actual metadata, upload bytes to qBittorrent, and verify the exact hash. Returns a managed job ID; never guesses a torrent from its name or unrelated new hashes. Dry-run first.", {
