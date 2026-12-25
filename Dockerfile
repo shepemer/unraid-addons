@@ -5,10 +5,7 @@ FROM ghcr.io/astral-sh/uv@sha256:df4cae8f3a96d175e2e5f992e597550000edbe78fdc2594
 FROM node:22-bookworm-slim@sha256:7af03b14a13c8cdd38e45058fd957bf00a72bbe17feac43b1c15a689c029c732
 
 ARG CODEX_NPM_VERSION=latest
-ARG NPM_VERSION=12.2.1
-# npm still bundles undici 6.29.0; replace it with the patched 6.x release.
-ARG NPM_UNDICI_VERSION=6.29.1
-ARG NPM_UNDICI_SHA256=29c4b8e0b2d86cb8795571c1959012ce057a14ecfd34858335f47c31e770a04f
+ARG NPM_VERSION=12.2.3
 ARG TTYD_VERSION=1.7.7
 ARG TARGETARCH
 
@@ -61,17 +58,9 @@ RUN set -euo pipefail; \
     echo "${ttyd_sha256}  /usr/local/bin/ttyd" | sha256sum -c -; \
     chmod 0755 /usr/local/bin/ttyd
 
-RUN set -euo pipefail; \
+RUN --mount=type=bind,source=scripts,target=/build-scripts set -euo pipefail; \
     npm install -g "npm@${NPM_VERSION}" "@openai/codex@${CODEX_NPM_VERSION}"; \
-    npm_root="$(npm root -g)"; \
-    npm pack "undici@${NPM_UNDICI_VERSION}" --pack-destination /tmp; \
-    echo "${NPM_UNDICI_SHA256}  /tmp/undici-${NPM_UNDICI_VERSION}.tgz" | sha256sum -c -; \
-    rm -rf "${npm_root}/npm/node_modules/undici"; \
-    mkdir -p "${npm_root}/npm/node_modules/undici"; \
-    tar -xzf "/tmp/undici-${NPM_UNDICI_VERSION}.tgz" -C "${npm_root}/npm/node_modules/undici" --strip-components=1; \
-    actual_undici_version="$(node -p "require('${npm_root}/npm/node_modules/undici/package.json').version")"; \
-    test "${actual_undici_version}" = "${NPM_UNDICI_VERSION}"; \
-    rm -f "/tmp/undici-${NPM_UNDICI_VERSION}.tgz"; \
+    sh /build-scripts/upgrade-npm-tar.sh; \
     ln -sfn "$(readlink -f "$(command -v codex)")" /usr/local/bin/codex-bundled; \
     npm cache clean --force
 
